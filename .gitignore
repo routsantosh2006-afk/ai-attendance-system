@@ -3,3 +3,4 @@ __pycache__/
 *.py[cod]
 attendance.db
 attendance.csv
+/work/

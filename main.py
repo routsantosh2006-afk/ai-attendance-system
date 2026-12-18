@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import argparse
 import csv
+import getpass
+import hashlib
 import json
+import os
+import secrets
 import sqlite3
 import sys
 import time
@@ -18,6 +22,7 @@ import numpy as np
 
 DATABASE = Path(__file__).with_name("attendance.db")
 MATCH_THRESHOLD = 0.48
+PIN_ITERATIONS = 310_000
 
 
 def connect() -> sqlite3.Connection:
@@ -38,10 +43,88 @@ def connect() -> sqlite3.Connection:
             person_id TEXT NOT NULL REFERENCES people(person_id),
             attendance_date TEXT NOT NULL,
             check_in TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'PRESENT',
+            method TEXT NOT NULL DEFAULT 'FACE',
+            note TEXT NOT NULL DEFAULT '',
             UNIQUE(person_id, attendance_date)
         )"""
     )
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(attendance)")}
+    if "status" not in columns:
+        connection.execute("ALTER TABLE attendance ADD COLUMN status TEXT NOT NULL DEFAULT 'PRESENT'")
+    if "method" not in columns:
+        connection.execute("ALTER TABLE attendance ADD COLUMN method TEXT NOT NULL DEFAULT 'FACE'")
+    if "note" not in columns:
+        connection.execute("ALTER TABLE attendance ADD COLUMN note TEXT NOT NULL DEFAULT ''")
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS settings (
+            setting_key TEXT PRIMARY KEY,
+            setting_value TEXT NOT NULL
+        )"""
+    )
     return connection
+
+
+def _pin_digest(pin: str, salt: bytes) -> str:
+    return hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), salt, PIN_ITERATIONS).hex()
+
+
+def verify_admin_pin(pin: str) -> bool:
+    with connect() as connection:
+        values = dict(connection.execute(
+            "SELECT setting_key, setting_value FROM settings WHERE setting_key IN ('admin_pin_salt', 'admin_pin_hash')"
+        ).fetchall())
+    if "admin_pin_salt" not in values or "admin_pin_hash" not in values:
+        return False
+    salt = bytes.fromhex(values["admin_pin_salt"])
+    return secrets.compare_digest(_pin_digest(pin, salt), values["admin_pin_hash"])
+
+
+def require_admin() -> bool:
+    pin = os.environ.get("ATTENDANCE_ADMIN_PIN")
+    if pin is None:
+        pin = getpass.getpass("Admin PIN: ")
+    if verify_admin_pin(pin):
+        return True
+    print("Admin PIN is missing or incorrect. Set it with: py main.py set-admin-pin")
+    return False
+
+
+def set_admin_pin() -> None:
+    with connect() as connection:
+        is_set = connection.execute(
+            "SELECT 1 FROM settings WHERE setting_key = 'admin_pin_hash'"
+        ).fetchone() is not None
+    if is_set and not require_admin():
+        return
+
+    new_pin = getpass.getpass("New admin PIN (at least 4 characters): ")
+    if len(new_pin) < 4:
+        print("PIN must be at least 4 characters.")
+        return
+    if new_pin != getpass.getpass("Enter the new PIN again: "):
+        print("PINs did not match. No changes were made.")
+        return
+
+    save_admin_pin(new_pin)
+
+
+def save_admin_pin(new_pin: str) -> bool:
+    if len(new_pin) < 4:
+        return False
+
+    salt = secrets.token_bytes(16)
+    with connect() as connection:
+        connection.execute(
+            "INSERT OR REPLACE INTO settings(setting_key, setting_value) VALUES (?, ?)",
+            ("admin_pin_salt", salt.hex()),
+        )
+        connection.execute(
+            "INSERT OR REPLACE INTO settings(setting_key, setting_value) VALUES (?, ?)",
+            ("admin_pin_hash", _pin_digest(new_pin, salt)),
+        )
+    print("Admin PIN saved. Store it somewhere safe; the app does not save it as plain text.")
+    return True
 
 
 def camera_embedding(prompt: str, samples_needed: int = 5) -> np.ndarray | None:
@@ -110,7 +193,24 @@ def register_person(person_id: str, name: str) -> None:
     print(f"Registered {name} ({person_id}). The app stores a face embedding, not webcam images.")
 
 
-def mark_attendance() -> None:
+def register_many_people() -> None:
+    print("Batch registration started. Leave the student ID blank to finish.")
+    while True:
+        person_id = input("Student ID (or Enter to finish): ").strip()
+        if not person_id:
+            break
+
+        name = input("Student name: ").strip()
+        if not name:
+            print("Name cannot be blank. Student skipped.")
+            continue
+
+        register_person(person_id, name)
+
+    print("Batch registration finished.")
+
+
+def mark_attendance(late_after: str) -> None:
     with connect() as connection:
         people = connection.execute("SELECT person_id, name, face_embedding FROM people ORDER BY name").fetchall()
     if not people:
@@ -177,14 +277,49 @@ def mark_attendance() -> None:
 
     person = people[recognized]
     today = date.today().isoformat()
-    timestamp = datetime.now().isoformat(timespec="seconds")
+    now = datetime.now()
+    timestamp = now.isoformat(timespec="seconds")
+    threshold = datetime.strptime(late_after, "%H:%M").time()
+    status = "LATE" if now.time() > threshold else "PRESENT"
     with connect() as connection:
         cursor = connection.execute(
-            "INSERT OR IGNORE INTO attendance(person_id, attendance_date, check_in) VALUES (?, ?, ?)",
-            (person["person_id"], today, timestamp),
+            """INSERT OR IGNORE INTO attendance
+               (person_id, attendance_date, check_in, status, method, note)
+               VALUES (?, ?, ?, ?, 'FACE', '')""",
+            (person["person_id"], today, timestamp, status),
         )
     if cursor.rowcount:
-        print(f"Attendance recorded for {person['name']} at {timestamp}.")
+        print(f"Attendance recorded for {person['name']} at {timestamp} ({status}).")
+    else:
+        print(f"{person['name']} already has attendance recorded for today.")
+
+
+def manual_checkin(person_id: str, late_after: str, note: str) -> None:
+    with connect() as connection:
+        person = connection.execute(
+            "SELECT person_id, name FROM people WHERE person_id = ?", (person_id,)
+        ).fetchone()
+        if person is None:
+            print(f"No student found with ID {person_id}.")
+            return
+
+        now = datetime.now()
+        status = "LATE" if now.time() > datetime.strptime(late_after, "%H:%M").time() else "PRESENT"
+        cursor = connection.execute(
+            """INSERT OR IGNORE INTO attendance
+               (person_id, attendance_date, check_in, status, method, note)
+               VALUES (?, ?, ?, ?, 'MANUAL', ?)""",
+            (
+                person["person_id"],
+                date.today().isoformat(),
+                now.isoformat(timespec="seconds"),
+                status,
+                note.strip(),
+            ),
+        )
+
+    if cursor.rowcount:
+        print(f"Manual attendance recorded for {person['name']} ({status}).")
     else:
         print(f"{person['name']} already has attendance recorded for today.")
 
@@ -192,13 +327,14 @@ def mark_attendance() -> None:
 def show_report(day: str, export_path: str | None) -> None:
     with connect() as connection:
         rows = connection.execute(
-            """SELECT a.attendance_date, a.check_in, p.person_id, p.name
+            """SELECT a.attendance_date, a.check_in, p.person_id, p.name,
+                      a.status, a.method, a.note
                FROM attendance AS a JOIN people AS p USING (person_id)
                WHERE a.attendance_date = ? ORDER BY p.name""",
             (day,),
         ).fetchall()
 
-    headers = ("date", "check_in", "person_id", "name")
+    headers = ("date", "check_in", "person_id", "name", "status", "method", "note")
     if export_path:
         with open(export_path, "w", newline="", encoding="utf-8") as output:
             writer = csv.writer(output)
@@ -211,7 +347,69 @@ def show_report(day: str, export_path: str | None) -> None:
     if not rows:
         print("No attendance records.")
     for row in rows:
-        print(f"{row['check_in']}  {row['person_id']}  {row['name']}")
+        print(
+            f"{row['check_in']}  {row['person_id']}  {row['name']}  "
+            f"{row['status']}  {row['method']}  {row['note']}"
+        )
+
+
+def show_absent_report(day: str, export_path: str | None) -> None:
+    with connect() as connection:
+        rows = connection.execute(
+            """SELECT p.person_id, p.name
+               FROM people AS p
+               LEFT JOIN attendance AS a
+                   ON a.person_id = p.person_id AND a.attendance_date = ?
+               WHERE a.record_id IS NULL AND substr(p.created_at, 1, 10) <= ?
+               ORDER BY p.name""",
+            (day, day),
+        ).fetchall()
+
+    headers = ("person_id", "name", "date")
+    if export_path:
+        with open(export_path, "w", newline="", encoding="utf-8") as output:
+            writer = csv.writer(output)
+            writer.writerow(headers)
+            writer.writerows((row["person_id"], row["name"], day) for row in rows)
+        print(f"Exported {len(rows)} absent students to {export_path}.")
+        return
+
+    print(f"Students without attendance for {day}")
+    if not rows:
+        print("No absent students found (or no students are registered).")
+    for row in rows:
+        print(f"{row['person_id']}  {row['name']}")
+
+
+def search_people(query: str) -> None:
+    with connect() as connection:
+        rows = connection.execute(
+            """SELECT person_id, name FROM people
+               WHERE person_id LIKE ? COLLATE NOCASE OR name LIKE ? COLLATE NOCASE
+               ORDER BY name""",
+            (f"%{query}%", f"%{query}%"),
+        ).fetchall()
+    if not rows:
+        print(f"No student matched {query!r}.")
+        return
+    for row in rows:
+        print(f"{row['person_id']}  {row['name']}")
+
+
+def backup_database(output_path: str | None) -> None:
+    if output_path:
+        destination = Path(output_path)
+    else:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        destination = DATABASE.with_name(f"attendance_backup_{stamp}.db")
+    if destination.resolve() == DATABASE.resolve():
+        print("Choose a different path from the active attendance database.")
+        return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(DATABASE) as source:
+        with sqlite3.connect(destination) as backup:
+            source.backup(backup)
+    print(f"Database backup saved to {destination}.")
 
 
 def list_people() -> None:
@@ -245,29 +443,74 @@ def main() -> None:
     register = commands.add_parser("register", help="Enroll a consenting person")
     register.add_argument("--id", required=True, dest="person_id")
     register.add_argument("--name", required=True)
-    commands.add_parser("mark", help="Recognize a registered person and record attendance")
+    mark = commands.add_parser("mark", help="Recognize a registered person and record attendance")
+    mark.add_argument("--late-after", default="09:00", help="check-ins after this 24-hour time are labeled late")
+    manual = commands.add_parser("manual-checkin", help="Record attendance without the camera")
+    manual.add_argument("--id", required=True, dest="person_id")
+    manual.add_argument("--reason", required=True, dest="note", help="short reason for manual check-in")
+    manual.add_argument("--late-after", default="09:00", help="check-ins after this 24-hour time are labeled late")
     commands.add_parser("people", help="List registered people")
+    commands.add_parser("register-many", help="Enroll several consenting people in one session")
     delete = commands.add_parser("delete", help="Remove a person and their attendance history")
     delete.add_argument("--id", required=True, dest="person_id")
     report = commands.add_parser("report", help="View or export a day's attendance")
     report.add_argument("--date", default=date.today().isoformat())
     report.add_argument("--csv", dest="export_path")
+    absent = commands.add_parser("absent", help="List registered people without attendance on a date")
+    absent.add_argument("--date", default=date.today().isoformat())
+    absent.add_argument("--csv", dest="export_path")
+    search = commands.add_parser("search", help="Search registered people by name or ID")
+    search.add_argument("query", help="part of a student's name or ID")
+    backup = commands.add_parser("backup", help="Create a copy of the attendance database")
+    backup.add_argument("--output", help="destination file; defaults to a timestamped backup beside the database")
+    commands.add_parser("set-admin-pin", help="Set or change the admin PIN")
 
     args = parser.parse_args()
+    if args.command == "set-admin-pin":
+        set_admin_pin()
+        return
+    if args.command == "mark":
+        try:
+            datetime.strptime(args.late_after, "%H:%M")
+        except ValueError:
+            parser.error("--late-after must use 24-hour HH:MM format, for example 09:00")
+        mark_attendance(args.late_after)
+        return
+    if not require_admin():
+        return
+
+    if args.command == "manual-checkin":
+        try:
+            datetime.strptime(args.late_after, "%H:%M")
+        except ValueError:
+            parser.error("--late-after must use 24-hour HH:MM format, for example 09:00")
+        if not args.note.strip():
+            parser.error("--reason cannot be blank")
+        manual_checkin(args.person_id, args.late_after, args.note)
+        return
+
+    if args.command in ("report", "absent"):
+        try:
+            datetime.strptime(args.date, "%Y-%m-%d")
+        except ValueError:
+            parser.error("--date must use YYYY-MM-DD format")
+
     if args.command == "register":
         register_person(args.person_id, args.name)
-    elif args.command == "mark":
-        mark_attendance()
+    elif args.command == "register-many":
+        register_many_people()
     elif args.command == "people":
         list_people()
     elif args.command == "delete":
         delete_person(args.person_id)
     elif args.command == "report":
-        try:
-            datetime.strptime(args.date, "%Y-%m-%d")
-        except ValueError:
-            parser.error("--date must use YYYY-MM-DD format")
         show_report(args.date, args.export_path)
+    elif args.command == "absent":
+        show_absent_report(args.date, args.export_path)
+    elif args.command == "search":
+        search_people(args.query)
+    elif args.command == "backup":
+        backup_database(args.output)
 
 
 if __name__ == "__main__":
@@ -276,3 +519,9 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("\nCancelled.")
         sys.exit(130)
+    finally:
+        if os.environ.get("ATTENDANCE_PAUSE") == "1":
+            try:
+                input("Press Enter to close this window...")
+            except EOFError:
+                pass
